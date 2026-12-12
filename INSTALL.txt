@@ -1,0 +1,16 @@
+Inspecto Wand - setup (Windows)
+
+Easiest: double-click Cai-Dat-Inspecto.bat, paste your Wand token,
+hit CONNECT. The green galaxy iris means Wand is awake.
+
+Command line alternative, from this folder in PowerShell:
+
+powershell -ExecutionPolicy Bypass -File .\install-windows.ps1 -Token YOUR_TOKEN_HERE
+
+That stores the token, creates the default config and work folder,
+registers start-with-Windows, and runs Wand immediately. It appears
+on the Inspecto dashboard as companion-main (wire name unchanged).
+
+Edit later if needed: %USERPROFILE%\.inspecto-companion.json
+(work folders and command profiles). Emergency stop: create the file
+INSPECTO-KILL next to that config.

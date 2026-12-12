@@ -1,0 +1,58 @@
+{
+  "auditLog": "C:/inspecto-work/companion-audit.jsonl",
+  "fences": [
+    "C:/inspecto-work"
+  ],
+  "instance": "companion-main",
+  "profiles": {
+    "dev": [
+      [
+        "git"
+      ],
+      [
+        "python"
+      ],
+      [
+        "py"
+      ],
+      [
+        "npm",
+        "test"
+      ],
+      [
+        "npm",
+        "run"
+      ],
+      [
+        "node"
+      ]
+    ],
+    "lab": [
+      [
+        "docker"
+      ],
+      [
+        "wsl"
+      ],
+      [
+        "powershell"
+      ],
+      [
+        "VBoxManage"
+      ]
+    ],
+    "setup": [
+      [
+        "winget"
+      ],
+      [
+        "choco"
+      ],
+      [
+        "go"
+      ]
+    ]
+  },
+  "relay": "https://beacon.secuscan.dannyphan.me/bridge",
+  "cron": []
+}

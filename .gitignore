@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.bak
+.secrets/
+*token*
+*.env
+inspecto-oast.json
+companion-audit.jsonl
+INSPECTO-KILL
+KILL
+*.zip
