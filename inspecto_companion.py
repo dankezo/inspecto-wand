@@ -42,7 +42,7 @@ import sys
 import time
 import urllib.request
 
-VERSION = "3.8.3"
+VERSION = "3.8.5"
 MAX_OUTPUT = 200_000
 MAX_ARTIFACT = 2_000_000
 
@@ -151,6 +151,128 @@ TOOL_PROFILES = {
              "--silence", "--delay", str(max(1, int(1000 / max(1, rate))))]),
     },
 }
+
+
+# --------------------------------------------------------------------------
+# PATH refresh (Windows installer disease, fixed 3.8.5)
+# winget/choco/go installers update the REGISTRY PATH, not the PATH of
+# already-running processes. A Wand started before Go existed therefore
+# kept reporting "go not on PATH" forever, and `go install` binaries land
+# in ~/go/bin which is on nobody's PATH by default. refresh_process_path
+# re-reads the registry (winreg, Windows only), merges GOPATH/bin,
+# GOBIN, ~/go/bin and the default Go install dir into this process's
+# PATH, and is called before/after every tool detect + install so a
+# fresh install is visible in the same session - no reopen needed.
+# --------------------------------------------------------------------------
+def registry_path_entries(winreg_module=None):
+    """PATH entries from the Windows registry (machine + user).
+    Returns [] on non-Windows or any registry error. The module is
+    injectable so tests can mock winreg on any OS."""
+    if winreg_module is None:
+        if not sys.platform.startswith("win"):
+            return []
+        try:
+            import winreg as winreg_module
+        except ImportError:
+            return []
+    entries = []
+    locations = (
+        (winreg_module.HKEY_LOCAL_MACHINE,
+         r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        (winreg_module.HKEY_CURRENT_USER, r"Environment"),
+    )
+    for hive, subkey in locations:
+        try:
+            with winreg_module.OpenKey(hive, subkey) as key:
+                value, _kind = winreg_module.QueryValueEx(key, "Path")
+        except OSError:
+            continue
+        for entry in str(value or "").split(";"):
+            entry = os.path.expandvars(entry.strip())
+            if entry:
+                entries.append(entry)
+    return entries
+
+
+def go_bin_dirs(env=None, home=None):
+    """Directories `go install` drops binaries into: GOBIN, each
+    GOPATH entry's bin/, and the default ~/go/bin."""
+    env = os.environ if env is None else env
+    home = home or env.get("USERPROFILE") or env.get("HOME") \
+        or os.path.expanduser("~")
+    dirs = []
+    if env.get("GOBIN"):
+        dirs.append(env["GOBIN"])
+    for entry in str(env.get("GOPATH") or "").split(os.pathsep):
+        if entry.strip():
+            dirs.append(os.path.join(entry.strip(), "bin"))
+    dirs.append(os.path.join(home, "go", "bin"))
+    seen, out = set(), []
+    for d in dirs:
+        if d and d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def known_go_dirs(env=None):
+    """Default Go install locations a registry refresh might still
+    miss (installer wrote PATH for a different user, etc.)."""
+    env = os.environ if env is None else env
+    dirs = []
+    for var in ("ProgramFiles", "ProgramFiles(x86)"):
+        if env.get(var):
+            dirs.append(env[var].rstrip("\\/") + "\\Go\\bin")
+    if env.get("LOCALAPPDATA"):
+        dirs.append(env["LOCALAPPDATA"].rstrip("\\/")
+                    + "\\Programs\\Go\\bin")
+    return dirs
+
+
+def merge_path_entries(current, extra, sep=None):
+    """current PATH string + extra entries, deduped. Windows entries
+    compare case-insensitively and ignore a trailing slash."""
+    sep = os.pathsep if sep is None else sep
+    windows_style = sep == ";"
+
+    def key(entry):
+        norm = entry.strip().rstrip("\\/")
+        return norm.lower() if windows_style else norm
+
+    merged, seen = [], set()
+    for entry in list(str(current or "").split(sep)) + list(extra or []):
+        entry = str(entry or "").strip()
+        if not entry or key(entry) in seen:
+            continue
+        seen.add(key(entry))
+        merged.append(entry)
+    return sep.join(merged)
+
+
+def refresh_process_path(env=None, registry_reader=None, sep=None,
+                         home=None):
+    """Merge registry PATH + go bin dirs into env["PATH"] in place.
+    Returns the new PATH string. Safe on non-Windows: registry read
+    is a no-op there, go bin dirs still merge."""
+    env = os.environ if env is None else env
+    reader = registry_reader or registry_path_entries
+    try:
+        extra = list(reader() or [])
+    except Exception:
+        extra = []
+    extra += go_bin_dirs(env, home=home) + known_go_dirs(env)
+    env["PATH"] = merge_path_entries(env.get("PATH", ""), extra, sep=sep)
+    return env["PATH"]
+
+
+# Go bootstrap recipes, tried in order when a tool only has a
+# `go install` recipe and Go is missing.
+GO_BOOTSTRAP_RECIPES = (
+    ("winget", ["winget", "install", "--id", "GoLang.Go", "-e",
+                "--accept-source-agreements",
+                "--accept-package-agreements"]),
+    ("choco", ["choco", "install", "golang", "-y"]),
+)
 
 
 def target_host(target):
@@ -421,6 +543,16 @@ class Companion:
         failure (stops at first failing step unless continueOnError)."""
         profile = params.get("profile") or "dev"
         results = []
+        job_started = time.time()
+
+        def finish(out):
+            self.audit({"ts": time.time(), "kind": "job",
+                        "profile": profile, "ok": out["ok"],
+                        "stage": out.get("stage"),
+                        "steps": len(params.get("steps") or []),
+                        "exitCode": 0 if out["ok"] else 1,
+                        "durationSec": round(time.time() - job_started, 3)})
+            return out
         for i, setup in enumerate(params.get("setup") or []):
             check = setup.get("checkArgv") or []
             probe = self.run_argv(profile, check, cwd=params.get("cwd"),
@@ -442,8 +574,8 @@ class Companion:
                              "done" if installed["exitCode"] == 0 else "failed",
                              "exit %s" % installed["exitCode"])
             if installed["exitCode"] != 0 and not params.get("continueOnError"):
-                return {"ok": False, "stage": "setup", "results": results,
-                        "artifacts": []}
+                return finish({"ok": False, "stage": "setup",
+                               "results": results, "artifacts": []})
         for i, step in enumerate(params.get("steps") or []):
             name = step.get("name") or ("step-%d" % (i + 1))
             self.progress_cb(cid, name, "running", "")
@@ -456,11 +588,12 @@ class Companion:
                              "done" if res["exitCode"] == 0 else "failed",
                              (res["stdout"] or res["stderr"])[-500:])
             if res["exitCode"] != 0 and not params.get("continueOnError"):
-                return {"ok": False, "stage": name, "results": results,
-                        "artifacts": self.collect_artifacts(params)}
-        return {"ok": True, "results": results,
-                "artifacts": self.collect_artifacts(params),
-                "environment": self.environment_fingerprint()}
+                return finish({"ok": False, "stage": name,
+                               "results": results,
+                               "artifacts": self.collect_artifacts(params)})
+        return finish({"ok": True, "results": results,
+                       "artifacts": self.collect_artifacts(params),
+                       "environment": self.environment_fingerprint()})
 
     def collect_artifacts(self, params):
         artifacts = []
@@ -622,15 +755,24 @@ class Companion:
                     "durationSec": round(time.time() - started, 3)}
 
     def tool_detect(self, name):
+        """A tool counts as installed only when its binary is found
+        AND its version probe actually runs (exit 0). A stale file on
+        PATH that cannot execute is reported found-but-broken, never
+        as ready."""
         profile = TOOL_PROFILES[name]
+        refresh_process_path()
         path = shutil.which(profile["binary"])
-        version = None
+        version, probe_code = None, None
         if path:
             probe = self._run_fixed(profile["versionArgv"], timeout=20)
+            probe_code = probe["exitCode"]
             text = (probe["stdout"] or probe["stderr"]).strip()
             version = text.splitlines()[0][:120] if text else None
-        return {"tool": name, "installed": bool(path), "path": path,
-                "version": version,
+        verified = bool(path) and probe_code == 0
+        return {"tool": name, "installed": verified, "verified": verified,
+                "found": bool(path), "path": path,
+                "version": version if verified else None,
+                "probeExitCode": probe_code,
                 "installers": sorted(profile["install"].keys()),
                 "rateMax": profile["rateMax"],
                 "rateDefault": profile["rateDefault"]}
@@ -683,18 +825,49 @@ class Companion:
             before = self.tool_detect(name)
             if before["installed"]:
                 return {"action": action, "tool": name, "skipped": True,
-                        "reason": "already installed", **before}
+                        "reason": "already installed and verified",
+                        **before}
+            refresh_process_path()
             installer = params.get("installer")
+            bootstrap = []
             if not installer:
                 for cand in ("winget", "choco", "go"):
                     if cand in profile["install"] and shutil.which(cand):
                         installer = cand
                         break
-            if not installer or installer not in profile["install"]:
+            if (not installer or installer == "go") \
+                    and "go" in profile["install"] \
+                    and not shutil.which("go"):
+                # Go-only recipe and no Go: bootstrap it (winget, then
+                # choco), refreshing PATH from the registry after each
+                # attempt so the same session can use it immediately.
+                for manager, argv in GO_BOOTSTRAP_RECIPES:
+                    if not shutil.which(manager):
+                        bootstrap.append({"manager": manager,
+                                          "skipped": "not on PATH"})
+                        continue
+                    self.progress_cb(cid, "install:go", "running",
+                                     manager)
+                    boot = self._run_fixed(
+                        argv, timeout=params.get("timeout") or 900)
+                    refresh_process_path()
+                    bootstrap.append({
+                        "manager": manager,
+                        "exitCode": boot["exitCode"],
+                        "goFound": bool(shutil.which("go")),
+                        "stderrTail": boot["stderr"][-300:]})
+                    if shutil.which("go"):
+                        break
+                if shutil.which("go"):
+                    installer = "go"
+            if not installer or installer not in profile["install"] \
+                    or not shutil.which(installer):
                 raise ValueError(
-                    "no usable installer for %s (recipes: %s; need one "
-                    "of those package managers on PATH)"
-                    % (name, ", ".join(sorted(profile["install"]))))
+                    "no usable installer for %s (recipes: %s; bootstrap "
+                    "attempts: %s)"
+                    % (name, ", ".join(sorted(profile["install"])),
+                       json.dumps(bootstrap) if bootstrap
+                       else "none - install winget, choco or Go first"))
             argv = profile["install"][installer]
             self.progress_cb(cid, "install:%s" % name, "running",
                              installer)
@@ -706,6 +879,7 @@ class Companion:
             else:
                 result = self._run_fixed(argv,
                                          timeout=params.get("timeout") or 900)
+            refresh_process_path()
             after = self.tool_detect(name)
             self.audit({"ts": time.time(), "tool": name,
                         "action": "install", "installer": installer,
@@ -713,8 +887,21 @@ class Companion:
                             json.dumps(argv).encode()).hexdigest(),
                         "exitCode": result["exitCode"],
                         "installed": after["installed"]})
+            detail = None
+            if not after["installed"]:
+                if not after["found"]:
+                    detail = ("installer exited %s but %s is still not "
+                              "on PATH after a registry refresh "
+                              "(go bin dirs checked: %s)"
+                              % (result["exitCode"], profile["binary"],
+                                 ", ".join(go_bin_dirs())))
+                else:
+                    detail = ("binary found at %s but its version "
+                              "probe exited %s"
+                              % (after["path"], after["probeExitCode"]))
             return {"action": action, "tool": name,
-                    "installer": installer, "install": result, **after}
+                    "installer": installer, "install": result,
+                    "bootstrap": bootstrap, "detail": detail, **after}
         if action == "run":
             scope = params.get("scope") or []
             targets = params.get("targets") or (
@@ -836,8 +1023,17 @@ class Companion:
                     if isinstance(f, dict) and f.get(k):
                         nxt.append(str(f[k])); break
             current = list(dict.fromkeys(nxt))[:budget]
+        findings_total = sum(e.get("findingCount") or 0 for e in events)
+        self.audit({"ts": time.time(), "kind": "recon", "preset": preset,
+                    "eventBudget": budget, "spent": spent,
+                    "findingCount": findings_total,
+                    "toolsRun": [e["tool"] for e in events],
+                    "exitCode": 0})
+        self.jobs_done += 1
+        self.last_job_at = time.time()
         return {"preset": preset, "plan": plan, "events": events,
                 "eventBudget": budget, "spent": spent,
+                "findingCount": findings_total,
                 "scopeWarnings": warnings}
 
     # -- Wand cron: scheduled jobs without an agent awake ---------------
