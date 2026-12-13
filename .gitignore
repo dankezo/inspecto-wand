@@ -9,3 +9,5 @@ companion-audit.jsonl
 INSPECTO-KILL
 KILL
 *.zip
+dist/
+build/
