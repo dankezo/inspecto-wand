@@ -17,6 +17,9 @@ run() {  # name, command...
 run companion python3 tests/test_companion.py
 run integration python3 tests/test_integration.py
 run fleet python3 tests/test_fleet.py
+run packaging python3 tests/test_packaging.py
+run installer python3 tests/test_installer.py
+run gui_state python3 tests/test_gui_state.py
 run mutation python3 tests/mutation_check.py
 if [ $status -eq 0 ]; then echo "ALL GREEN - Wand suites pass, all mutants killed.";
 else echo "RED - see output above."; fi
