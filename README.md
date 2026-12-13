@@ -7,7 +7,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-35d46a" alt="MIT license">
   <img src="https://img.shields.io/badge/python-3.10%2B-35d46a" alt="Python 3.10+">
-  <img src="https://img.shields.io/badge/version-3.8.0-35d46a" alt="Version 3.8.0">
+  <img src="https://img.shields.io/badge/version-3.8.5-35d46a" alt="Version 3.8.5">
   <img src="https://img.shields.io/badge/dependencies-none-35d46a" alt="No dependencies">
 </p>
 
@@ -33,11 +33,33 @@ because the gem is Wand itself. Wand awake, eye alight.
 1. Download `agent-inspecto-companion.zip` from the
    [latest release](https://github.com/dankezo/inspecto-wand/releases)
    and unzip it somewhere permanent.
-2. Double-click **`Cai-Dat-Inspecto.bat`**.
-3. Paste your relay token, pick a work folder, hit **CONNECT**.
+2. Double-click **`Setup-Inspecto-Wand.bat`** (first time only). It
+   finds Python, installs the one optional dependency (certifi), and
+   opens the setup window. No Python? It tells you where to get it.
+3. Paste your relay token, pick a work folder and command profiles,
+   hit **CONNECT**. Wand registers itself to start with Windows and
+   appears on the Inspecto dashboard as `companion-main`.
+4. Open the **Tools** tab and press **INSTALL SELECTED TOOLS** - Wand
+   installs its own red-team tools (nuclei, httpx, subfinder, katana,
+   ffuf, dalfox, ...) via winget/choco/go. Go itself is bootstrapped
+   first when missing (winget, choco fallback), PATH is refreshed
+   from the Windows registry plus `~/go/bin` in-process, and a tool
+   only counts as installed after its version probe actually runs -
+   no close-and-reopen dance, failures reported per tool with the
+   reason, installer output streaming live into the log. Nothing
+   heavy installs without your tick + click.
 
-Done. Wand registers itself to start with Windows and appears on the
-Inspecto dashboard as `companion-main`. Linux:
+Everyday start: double-click **`Run-Inspecto-Wand.bat`** - it launches
+the companion and opens the **Monitor** window (heartbeat, queue,
+jobs/findings/last-job/recon-budget cards, activity chart, scheduled
+jobs, live audit log, verified tool chips, animated galaxy gem), no
+setup questions. `Cai-Dat-Inspecto.bat` remains as an alias for old
+shortcuts.
+
+Prefer a single binary? `InspectoWand.exe` (windowed, gem icon) is
+built by the GitHub Actions workflow in this repo and attached to
+version releases; `build-exe.bat` builds it locally on Windows. The
+.bat launchers stay the primary route. Linux:
 `INSPECTO_TOKEN=<token> ./install-linux.sh` installs a systemd user
 service.
 
@@ -117,3 +139,6 @@ mutant before anything ships.
 
 MIT, by Danny Phan. The eye lives at
 [dankezo/agent-inspecto](https://github.com/dankezo/agent-inspecto).
+
+
+Scope mode: Scope fence is warn-and-log by default (loosest setting): empty scope allows everything, a provided scope list only adds scopeWarnings for out-of-scope targets, and blocking happens only with explicit scopeMode strict. Rate caps and audit logging stay.
