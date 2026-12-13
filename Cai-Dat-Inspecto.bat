@@ -1,9 +1,5 @@
 @echo off
-rem Double-click to open the Inspecto Wand setup window.
+rem Alias kept for old shortcuts - the setup launcher has a clearer
+rem English name now. This file simply forwards to it.
 cd /d %~dp0
-where pyw >nul 2>nul && (start "" pyw inspecto_setup.pyw & exit /b)
-where pythonw >nul 2>nul && (start "" pythonw inspecto_setup.pyw & exit /b)
-where py >nul 2>nul && (py inspecto_setup.pyw & exit /b)
-where python >nul 2>nul && (python inspecto_setup.pyw & exit /b)
-echo Python not found. Install Python from python.org, then run this file again.
-pause
+call "%~dp0Setup-Inspecto-Wand.bat"
