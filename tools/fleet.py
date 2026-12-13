@@ -117,4 +117,4 @@ if __name__ == "__main__":
         sys.argv[1] if len(sys.argv) > 1 else "e2b",
         sys.argv[2] if len(sys.argv) > 2 else "fleet-1",
         sys.argv[3] if len(sys.argv) > 3 else
-        "https://beacon.secuscan.dannyphan.me/bridge"), indent=1))
+        "https://your-relay.example.com/bridge"), indent=1))

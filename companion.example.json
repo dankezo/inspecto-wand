@@ -53,6 +53,7 @@
       ]
     ]
   },
-  "relay": "https://beacon.secuscan.dannyphan.me/bridge",
-  "cron": []
+  "relay": "https://your-relay.example.com/bridge",
+  "cron": [],
+  "scopeMode": "permissive"
 }

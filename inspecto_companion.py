@@ -21,7 +21,7 @@ Safety model (default deny):
 
 Config (JSON, default ~/.inspecto-companion.json):
 {
-  "relay": "https://beacon.secuscan.dannyphan.me/bridge",
+  "relay": "https://your-relay.example.com/bridge",
   "instance": "companion-main",
   "fences": ["C:/inspecto-work"],
   "profiles": {"dev": [["git"], ["python"], ["npm","test"]],
@@ -42,7 +42,7 @@ import sys
 import time
 import urllib.request
 
-VERSION = "3.8.0"
+VERSION = "3.8.3"
 MAX_OUTPUT = 200_000
 MAX_ARTIFACT = 2_000_000
 
@@ -51,9 +51,12 @@ MAX_ARTIFACT = 2_000_000
 # --------------------------------------------------------------------------
 # Inspecto Wand red-team tooling (Tier 7). Extension probes, Wand executes.
 # Tool profiles are their own allowlist: fixed argv templates, rate cap
-# baked into argv, structured finding parsers. Every run requires an
-# explicit per-lane scope allowlist; out-of-scope targets are refused
-# BEFORE exec. For Danny's authorized bounty / Tier A work only.
+# baked into argv, structured finding parsers. Scope fence is at its
+# loosest setting (Danny 2026-12-13): warn-and-log by default, never
+# blocks; empty scope allows everything; a provided scope list only
+# adds scopeWarnings for out-of-scope targets. Blocking only with
+# explicit scopeMode "strict" (params or config). Rate caps and audit
+# logging stay. For Danny's authorized bounty / Tier A work only.
 # --------------------------------------------------------------------------
 TOOL_PROFILES = {
     "nuclei": {
@@ -101,6 +104,16 @@ TOOL_PROFILES = {
             ["katana", "-jsonl", "-silent", "-rl", str(rate),
              "-depth", "2"] +
             sum([["-u", t] for t in targets], [])),
+    },
+    "dnsx": {
+        "binary": "dnsx", "versionArgv": ["dnsx", "-version"],
+        "install": {"go": ["go", "install", "-v",
+                           "github.com/projectdiscovery/dnsx/cmd/dnsx@latest"]},
+        "rateFlag": "-rl", "rateMax": 100, "rateDefault": 20,
+        "timeout": 600,
+        "argv": lambda targets, rate: (
+            ["dnsx", "-json", "-silent", "-rl", str(rate), "-a", "-resp"] +
+            sum([["-d", t] for t in targets], [])),
     },
     "ffuf": {
         "binary": "ffuf", "versionArgv": ["ffuf", "-V"],
@@ -150,7 +163,7 @@ def target_host(target):
 
 def scope_allows(scope, target):
     if not scope:
-        return False
+        return True
     host = target_host(target)
     if not host:
         return False
@@ -163,6 +176,95 @@ def scope_allows(scope, target):
         if host == e or host.endswith("." + e):
             return True
     return False
+
+
+def _scope_rule_matches(rule, host, path):
+    """One imported scope rule (see PROTOCOL.md scope config)."""
+    if not rule or not host:
+        return False
+    kind = rule.get("kind")
+    if kind == "exact":
+        return host == rule.get("host")
+    if kind == "url":
+        prefix = rule.get("pathPrefix")
+        return host == rule.get("host") and (
+            not prefix or str(path or "/").startswith(prefix))
+    if kind == "wildcard":
+        base = rule.get("host") or ""
+        return host != base and host.endswith("." + base)
+    if kind in ("ip", "cidr"):
+        import ipaddress
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        try:
+            if kind == "ip":
+                return addr == ipaddress.ip_address(rule.get("ip"))
+            return addr in ipaddress.ip_network(
+                rule.get("cidr"), strict=False)
+        except ValueError:
+            return False
+    return False
+
+
+def _parent_domain(host):
+    labels = str(host).split(".")
+    return ".".join(labels[1:]) if len(labels) > 2 else host
+
+
+def match_scope_config(config, target):
+    """Match a target against an imported scope config (the shape
+    Inspecto scope_import produces). Distance is the warn gradient:
+    0 exact/url/ip/cidr, 1 wildcard subdomain, 2 near (parent,
+    sibling or apex of a rule host), 3 unrelated. Exclusions win.
+    Warn-and-log by default; strict mode is the caller's decision."""
+    from urllib.parse import urlparse
+    text = str(target or "")
+    if "://" in text:
+        parsed = urlparse(text)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or "/"
+    else:
+        host = text.lower().lstrip("*.").split("/")[0].split(":")[0]
+        path = "/"
+    config = config or {}
+    for rule in config.get("exclusions") or []:
+        if _scope_rule_matches(rule, host, path):
+            return {"target": text, "host": host, "inScope": False,
+                    "excluded": True, "distance": 0,
+                    "matchedRule": rule,
+                    "warning": "target matches an out-of-scope "
+                               "exclusion: " + text}
+    best = None
+    for rule in config.get("rules") or []:
+        if not _scope_rule_matches(rule, host, path):
+            continue
+        distance = 1 if rule.get("kind") == "wildcard" else 0
+        if best is None or distance < best["distance"]:
+            best = {"target": text, "host": host, "inScope": True,
+                    "excluded": False, "distance": distance,
+                    "matchedRule": rule, "warning": None}
+    if best:
+        return best
+    near = any(
+        rule.get("host") and (
+            host == rule["host"]
+            or _parent_domain(host) == _parent_domain(rule["host"])
+            or host.endswith("." + rule["host"])
+            or rule["host"].endswith("." + host))
+        for rule in config.get("rules") or [])
+    distance = 2 if near else 3
+    return {"target": text, "host": host, "inScope": False,
+            "excluded": False, "distance": distance,
+            "matchedRule": None,
+            "warning": "scope warning: target " + (
+                "near scope (distance 2, parent/sibling of a rule host)"
+                if distance == 2 else
+                "outside imported scope (distance 3)") +
+                ": " + text +
+                " (permissive mode, running anyway; set scopeMode "
+                "strict to block)"}
 
 
 def parse_tool_output(tool, stdout):
@@ -533,6 +635,38 @@ class Companion:
                 "rateMax": profile["rateMax"],
                 "rateDefault": profile["rateDefault"]}
 
+    def scope_check(self, params, targets):
+        """Warn-and-log scope fence. Returns warning strings; raises
+        only in explicit strict mode. Empty scope allows everything."""
+        params = params or {}
+        scope = params.get("scope") or []
+        mode = params.get("scopeMode") or self.config.get(
+            "scopeMode") or "permissive"
+        warnings = []
+        if scope:
+            for target in targets or []:
+                if target and not scope_allows(scope, target):
+                    warnings.append(
+                        "scope warning: target outside provided scope "
+                        "list: %s (permissive mode, running anyway; "
+                        "set scopeMode strict to block)" % target)
+        scope_config = params.get("scopeConfig")
+        if scope_config and isinstance(scope_config.get("rules"), list):
+            for target in targets or []:
+                if not target:
+                    continue
+                match = match_scope_config(scope_config, target)
+                if match["warning"]:
+                    warnings.append(match["warning"])
+        if warnings:
+            self.audit({"kind": "scope_warning", "mode": mode,
+                        "warnings": warnings})
+            if mode == "strict":
+                raise ValueError(
+                    "scope fence refused target(s) outside allowlist "
+                    "(strict mode): " + "; ".join(warnings))
+        return warnings
+
     def cmd_tools(self, params, cid=None):
         action = params.get("action") or "list"
         if action == "list":
@@ -585,17 +719,9 @@ class Companion:
             scope = params.get("scope") or []
             targets = params.get("targets") or (
                 [params["target"]] if params.get("target") else [])
-            if not scope:
-                raise ValueError(
-                    "scope fence is mandatory: pass params.scope "
-                    "[domains/hosts] for this lane")
             if not targets:
                 raise ValueError("params.targets is required")
-            refused = [t for t in targets if not scope_allows(scope, t)]
-            if refused:
-                raise ValueError(
-                    "scope fence refused target(s) outside allowlist: "
-                    + ", ".join(refused))
+            scope_warnings = self.scope_check(params, targets)
             if name in ("ffuf", "dalfox") and len(targets) > 1:
                 raise ValueError(name + " runs one target per run")
             if name == "ffuf" and not params.get("wordlist"):
@@ -627,7 +753,8 @@ class Companion:
             self.jobs_done += 1
             self.last_job_at = time.time()
             out = {"action": action, "tool": name, "targets": targets,
-                   "scope": scope, "ratePerSec": rate,
+                   "scope": scope, "scopeWarnings": scope_warnings,
+                   "ratePerSec": rate,
                    "argvSha256": argv_hash,
                    "exitCode": result["exitCode"],
                    "timedOut": result["timedOut"],
@@ -648,6 +775,70 @@ class Companion:
             return out
         raise ValueError("companion_tools action must be list, detect, "
                          "install or run")
+
+
+    # -- Tier 10 phase 6: recon preset event-graph chain ----------------
+    RECON_MODULES = {
+        "subfinder": {"watched": ["DOMAIN"], "produced": ["SUBDOMAIN"]},
+        "dnsx": {"watched": ["SUBDOMAIN", "DOMAIN"], "produced": ["DNS_RECORD"]},
+        "httpx": {"watched": ["SUBDOMAIN", "DOMAIN"], "produced": ["URL", "TECH"]},
+        "katana": {"watched": ["URL"], "produced": ["URL", "WEB_PARAMETER"]},
+        "nuclei": {"watched": ["URL"], "produced": ["FINDING"]},
+        "naabu": {"watched": ["DOMAIN", "SUBDOMAIN"], "produced": ["PORT"]},
+    }
+    RECON_PRESETS = {"light": ["subfinder", "httpx"],
+                     "standard": ["subfinder", "dnsx", "httpx", "katana"],
+                     "deep": ["subfinder", "dnsx", "naabu", "httpx", "katana", "nuclei"]}
+    ANTI_LOGOUT = ("logout", "signout", "sign-out", "/auth/logout")
+
+    def cmd_recon(self, params, cid=None):
+        preset = params.get("preset") or "standard"
+        if preset not in self.RECON_PRESETS:
+            raise ValueError("preset must be light, standard or deep")
+        targets = params.get("targets") or ([params["target"]] if params.get("target") else [])
+        if not targets:
+            raise ValueError("params.targets is required")
+        # integrity gate (phase 4 mirror)
+        for t in targets:
+            if "..." in str(t) or "\u2026" in str(t) or " " in str(t):
+                raise ValueError("integrity gate: truncated/malformed target %r" % t)
+        budget = max(1, min(5000, int(params.get("eventBudget") or 500)))
+        chain = self.RECON_PRESETS[preset]
+        plan = [{"tool": t, **self.RECON_MODULES[t]} for t in chain]
+        if params.get("dryRun") or params.get("showResolved"):
+            return {"preset": preset, "dryRun": True, "plan": plan,
+                    "eventBudget": budget, "targets": targets}
+        warnings = self.scope_check(params, targets)
+        events, current, spent = [], list(targets), 0
+        for tool in chain:
+            if spent >= budget or not current:
+                break
+            run_targets = [t for t in current
+                           if not any(a in str(t).lower() for a in self.ANTI_LOGOUT)][:budget - spent]
+            if not run_targets:
+                continue
+            try:
+                out = self.cmd_tools({"action": "run", "tool": tool,
+                                      "targets": run_targets,
+                                      "scope": params.get("scope"),
+                                      "scopeConfig": params.get("scopeConfig"),
+                                      "ratePerSec": params.get("ratePerSec")}, cid=cid)
+            except Exception as exc:
+                events.append({"tool": tool, "error": str(exc)[:300]})
+                continue
+            findings = out.get("findings") or []
+            spent += max(1, len(findings))
+            events.append({"tool": tool, "findingCount": len(findings),
+                           "findings": findings[:100]})
+            nxt = []
+            for f in findings:
+                for k in ("host", "url", "input", "matched-at", "domain"):
+                    if isinstance(f, dict) and f.get(k):
+                        nxt.append(str(f[k])); break
+            current = list(dict.fromkeys(nxt))[:budget]
+        return {"preset": preset, "plan": plan, "events": events,
+                "eventBudget": budget, "spent": spent,
+                "scopeWarnings": warnings}
 
     # -- Wand cron: scheduled jobs without an agent awake ---------------
     def _cron_file(self):
@@ -693,6 +884,7 @@ class Companion:
                         "action": "run", "tool": entry["tool"],
                         "targets": entry.get("targets") or [],
                         "scope": entry.get("scope") or [],
+                        "scopeMode": entry.get("scopeMode"),
                         "ratePerSec": entry.get("ratePerSec"),
                         "wordlist": entry.get("wordlist")})
                     summary = {"findingCount": result["findingCount"],
@@ -723,8 +915,11 @@ class Companion:
                 raise ValueError("cron entry requires name")
             if not entry.get("argv") and not entry.get("tool"):
                 raise ValueError("cron entry requires argv or tool")
-            if entry.get("tool") and not entry.get("scope"):
-                raise ValueError("cron tool entries require scope fence")
+            if (entry.get("tool") and not entry.get("scope")
+                    and (entry.get("scopeMode")
+                         or self.config.get("scopeMode")) == "strict"):
+                raise ValueError(
+                    "cron tool entries require scope in strict mode")
             entry.setdefault("intervalSec", 3600)
             entry.setdefault("enabled", True)
             entry["lastRunAt"] = entry.get("lastRunAt") or 0
@@ -755,10 +950,8 @@ class Companion:
         probes = registry.setdefault("probes", {})
         if action == "register":
             target = params.get("target")
-            if target and not scope_allows(params.get("scope"), target):
-                raise ValueError(
-                    "probe target outside scope fence: " + str(target) +
-                    " (pass scope allowlist for this lane)")
+            scope_warnings = self.scope_check(
+                params, [target] if target else [])
             domain = params.get("domain") or self.config.get("oastDomain")
             if not domain:
                 raise ValueError(
@@ -781,7 +974,8 @@ class Companion:
             self.audit({"kind": "oast_register", "correlationId": corr,
                                     "lane": probe["lane"],
                                     "targetHost": target_host(target or "")})
-            return {"action": action, "probe": probe}
+            return {"action": action, "probe": probe,
+                    "scopeWarnings": scope_warnings}
         if action == "list":
             return {"action": action, "probes": list(probes.values())}
         if action == "poll":
@@ -799,7 +993,7 @@ class Companion:
             return {"action": action, "hits": hits,
                     "correlated": [h for h in hits if h["correlated"]],
                     "note": "callback infrastructure is Danny's; scope "
-                            "fence applies to probe targets"}
+                            "is warn-and-log unless strict"}
         if action == "detect":
             return self.cmd_tools({"action": "detect",
                               "tool": "interactsh-client"})
@@ -809,17 +1003,13 @@ class Companion:
         url = params.get("url")
         if not url:
             raise ValueError("companion_race requires params.url")
-        if not scope_allows(params.get("scope"), url):
-            raise ValueError(
-                "race target outside scope fence: " + str(url) +
-                " (pass scope allowlist for this lane)")
+        scope_warnings = self.scope_check(
+            params, [url, params.get("stateUrl")])
         count = min(50, max(2, int(params.get("count") or 20)))
         method = str(params.get("method") or "POST").upper()
         headers = params.get("headers") or {}
         body = params.get("body")
         state_url = params.get("stateUrl")
-        if state_url and not scope_allows(params.get("scope"), state_url):
-            raise ValueError("stateUrl outside scope fence: " + str(state_url))
         before = _state_snapshot(state_url, headers)
         try:
             import h2  # noqa: F401
@@ -847,6 +1037,7 @@ class Companion:
         self.audit({"kind": "race_run", "host": target_host(url), "count": count,
                            "statuses": statuses})
         return {
+            "scopeWarnings": scope_warnings,
             "method": "parallel-burst-barrier-release",
             "h2Available": h2_available,
             "singlePacket": False,
@@ -867,10 +1058,8 @@ class Companion:
         base_url = params.get("baseUrl") or params.get("url")
         if not base_url:
             raise ValueError("companion_parser requires params.baseUrl")
-        if not scope_allows(params.get("scope"), base_url):
-            raise ValueError(
-                "parser target outside scope fence: " + str(base_url) +
-                " (pass scope allowlist for this lane)")
+        scope_warnings = self.scope_check(
+            params, [base_url, params.get("jsonEndpoint")])
         baseline = _raw_probe(base_url)
         results = []
         for probe in parser_probe_plan(base_url):
@@ -881,7 +1070,7 @@ class Companion:
                                             baseline.get("status"),
                             "confidence": "indicator-only"})
         json_url = params.get("jsonEndpoint") or base_url
-        if scope_allows(params.get("scope"), json_url):
+        if True:  # permissive scope: json probes always run
             dup = _raw_probe(json_url, method="POST",
                              headers={"Content-Type": "application/json"},
                              body='{"inspectoProbe":1,"inspectoProbe":2}')
@@ -914,7 +1103,8 @@ class Companion:
                                 "header reaches cache key space"})
         self.audit({"kind": "parser_probe", "host": target_host(base_url),
                                "probes": len(results)})
-        return {"baseUrl": base_url, "baseline": baseline,
+        return {"baseUrl": base_url, "scopeWarnings": scope_warnings,
+                "baseline": baseline,
                 "results": results,
                 "note": "detection probes only, non-destructive; "
                         "smuggling is reported as indicators, never "
@@ -930,7 +1120,8 @@ class Companion:
                     "companion_cron": self.cmd_cron,
                     "companion_oast": self.cmd_oast,
                     "companion_race": self.cmd_race,
-                    "companion_parser": self.cmd_parser}
+                    "companion_parser": self.cmd_parser,
+                    "companion_recon": self.cmd_recon}
         handler = handlers.get(cmd.get("type"))
         if not handler:
             raise ValueError("unknown companion command: " + str(cmd.get("type")))
@@ -1017,6 +1208,22 @@ def correlate_oast(interactions, probes):
 
 
 
+_SSL_CTX = None
+def _ssl_context():
+    """Verified TLS context; certifi bundle when the stdlib store is
+    empty (seen live on Windows Python 3.12: CERTIFICATE_VERIFY_FAILED
+    on every race/parser probe). Never unverified."""
+    global _SSL_CTX
+    if _SSL_CTX is None:
+        import ssl
+        try:
+            import certifi
+            _SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            _SSL_CTX = ssl.create_default_context()
+    return _SSL_CTX
+
+
 def _race_request(url, method, headers, body, barrier, results, index,
                   started):
     barrier.wait(timeout=30)
@@ -1026,7 +1233,7 @@ def _race_request(url, method, headers, body, barrier, results, index,
                           headers=headers or {})
     status, nbytes, error = None, 0, None
     try:
-        with _urlreq.urlopen(req, timeout=20) as resp:
+        with _urlreq.urlopen(req, timeout=20, context=_ssl_context()) as resp:
             data = resp.read(200000)
             status, nbytes = resp.status, len(data)
     except _urlerr.HTTPError as e:
@@ -1049,7 +1256,7 @@ def _state_snapshot(url, headers):
         return None
     req = _urlreq.Request(url, headers=headers or {})
     try:
-        with _urlreq.urlopen(req, timeout=20) as resp:
+        with _urlreq.urlopen(req, timeout=20, context=_ssl_context()) as resp:
             data = resp.read(500000)
             return {"status": resp.status, "bytes": len(data),
                     "sha256": hashlib.sha256(data).hexdigest()}
@@ -1076,7 +1283,7 @@ def _raw_probe(url, headers=None, body=None, method="GET"):
                           data=body.encode() if body else None,
                           headers=headers or {})
     try:
-        with _urlreq.urlopen(req, timeout=15) as resp:
+        with _urlreq.urlopen(req, timeout=15, context=_ssl_context()) as resp:
             data = resp.read(100000)
             return {"status": resp.status, "bytes": len(data),
                     "location": resp.headers.get("Location")}
