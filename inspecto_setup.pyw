@@ -157,6 +157,134 @@ def load_saved_config():
 
 
 # --------------------------------------------------------------------------
+# Pure GUI state helpers (no tkinter; unit-tested in tests/test_gui_state.py)
+# --------------------------------------------------------------------------
+def tools_ready(tools):
+    """(installed, total) from detect_tool dicts."""
+    rows = list(tools or [])
+    return (sum(1 for t in rows if t.get("installed")), len(rows))
+
+
+def activity_buckets(records, now, count=12, span_seconds=3600):
+    """Ok/fail counts per time bucket over the trailing span, oldest
+    first. Records without a numeric ts are ignored."""
+    width = span_seconds / float(count)
+    buckets = [{"ok": 0, "fail": 0} for _ in range(count)]
+    for rec in records or []:
+        ts = rec.get("ts")
+        if not isinstance(ts, (int, float)):
+            continue
+        age = now - ts
+        if age < 0 or age >= span_seconds:
+            continue
+        idx = count - 1 - int(age // width)
+        ok = rec.get("exitCode") in (0, None) and not rec.get("timedOut")
+        buckets[idx]["ok" if ok else "fail"] += 1
+    return buckets
+
+
+def heartbeat_label(raw):
+    """Friendly one-line heartbeat state; raw detail stays in the log."""
+    text = str(raw or "")
+    if text.startswith("online"):
+        return ("Online", True)
+    if "unreachable" in text:
+        return ("Unreachable", False)
+    if "not seen" in text or "not there" in text:
+        return ("Not seen yet", False)
+    if "no token" in text:
+        return ("No token yet", False)
+    return (text or "Unknown", False)
+
+
+def setup_steps(token, relay, work_dir):
+    """Which setup steps look complete: [token, relay+folder, ready]."""
+    has_token = bool(str(token or "").strip())
+    has_place = bool(str(relay or "").strip()) and bool(
+        str(work_dir or "").strip())
+    return [has_token, has_place, has_token and has_place]
+
+
+def format_age(seconds):
+    """Compact age for the monitor: 12s, 3m, 2h, 1d."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "%ds" % seconds
+    if seconds < 3600:
+        return "%dm" % (seconds // 60)
+    if seconds < 86400:
+        return "%dh" % (seconds // 3600)
+    return "%dd" % (seconds // 86400)
+
+
+def monitor_summary(records, now):
+    """What is running / ran recently, from audit records: jobs in the
+    last hour (ok/fail), findings, last job, last recon budget."""
+    records = list(records or [])
+    hour = [r for r in records if isinstance(r.get("ts"), (int, float))
+            and 0 <= now - r["ts"] < 3600]
+    ok = sum(1 for r in hour if r.get("exitCode") in (0, None)
+             and not r.get("timedOut"))
+    findings = sum(r["findingCount"] for r in records
+                   if r.get("kind") != "recon"
+                   and isinstance(r.get("findingCount"), (int, float)))
+    stamped = [r for r in records
+               if isinstance(r.get("ts"), (int, float))]
+    last = max(stamped, key=lambda r: r["ts"]) if stamped else None
+    recon = [r for r in stamped if r.get("kind") == "recon"]
+    last_recon = max(recon, key=lambda r: r["ts"]) if recon else None
+    return {
+        "jobsHour": len(hour), "okHour": ok,
+        "failHour": len(hour) - ok,
+        "findings": int(findings),
+        "lastLabel": (str(last.get("tool") or last.get("profile")
+                          or last.get("kind") or last.get("action")
+                          or "job") if last else None),
+        "lastAgeSec": (now - last["ts"]) if last else None,
+        "lastOk": (last.get("exitCode") in (0, None)
+                   and not last.get("timedOut")) if last else None,
+        "reconRuns": len(recon),
+        "lastRecon": ({"preset": last_recon.get("preset"),
+                       "spent": last_recon.get("spent"),
+                       "eventBudget": last_recon.get("eventBudget")}
+                      if last_recon else None),
+    }
+
+
+def cron_summary(entries, now):
+    """Scheduled-job state for the monitor: enabled count, next due,
+    last result. Entries mirror companion inspecto-cron.json."""
+    entries = [e for e in (entries or []) if isinstance(e, dict)]
+    enabled = [e for e in entries if e.get("enabled", True)]
+    next_due = None
+    for entry in enabled:
+        interval = max(60, int(entry.get("intervalSec") or 3600))
+        due_in = (entry.get("lastRunAt") or 0) + interval - now
+        if next_due is None or due_in < next_due:
+            next_due = due_in
+    ran = [e for e in entries
+           if isinstance(e.get("lastResult"), dict)
+           and isinstance(e["lastResult"].get("at"), (int, float))]
+    last = max(ran, key=lambda e: e["lastResult"]["at"]) if ran else None
+    return {"total": len(entries), "enabled": len(enabled),
+            "nextDueInSec": next_due,
+            "lastName": last.get("name") if last else None,
+            "lastOk": (last["lastResult"].get("ok") if last else None)}
+
+
+def tool_state_label(tool):
+    """Tools-tab chip text: verified version beats bare presence."""
+    if tool.get("verified") or (tool.get("installed")
+                                and tool.get("version")):
+        return "installed - %s" % (tool.get("version") or "verified")
+    if tool.get("installed"):
+        return "installed"
+    if tool.get("found"):
+        return "found, probe failed"
+    return "missing (via %s)" % "/".join(tool.get("installers") or ["?"])
+
+
+# --------------------------------------------------------------------------
 # GUI
 # --------------------------------------------------------------------------
 def main(argv=None):
@@ -207,7 +335,10 @@ def main(argv=None):
     subtitle.pack(anchor="w")
     dot = tk.Canvas(header, width=16, height=16, bg=BG,
                     highlightthickness=0)
-    dot.pack(side="right", pady=(8, 0))
+    awake_text = tk.Label(header, text="Asleep", bg=BG, fg=MUTED,
+                          font=("Segoe UI", 10, "bold"))
+    awake_text.pack(side="right", pady=(10, 0))
+    dot.pack(side="right", pady=(8, 0), padx=(0, 6))
 
     motion = {"awake": False, "angle": 0.0, "job": None, "visible": True,
               "reduced": os.environ.get("INSPECTO_REDUCED_MOTION") == "1",
@@ -224,15 +355,20 @@ def main(argv=None):
                      "left", "right", "table"):
             gem.create_polygon(facets[name], fill=fills[name],
                                outline=GREEN, width=1)
-        if motion["awake"]:
-            for x, y, r, bright in gem_spiral_points(
-                    motion["angle"], 38, 32, 17):
-                gem.create_oval(x - r, y - r, x + r, y + r,
-                                fill="#ffffff" if bright else MINT,
-                                outline="")
-            for sx, sy in ((28, 20), (48, 18), (44, 42), (30, 44)):
-                gem.create_oval(sx - 1, sy - 1, sx + 1, sy + 1,
-                                fill="#ffffff", outline="")
+        # The gem carries its galaxy always - it IS Wand. Awake makes
+        # it bright and animated; asleep is the same galaxy, dim and
+        # still (reduced motion also lands on this still frame).
+        awake = motion["awake"]
+        for x, y, r, bright in gem_spiral_points(
+                motion["angle"], 38, 32, 17):
+            fill = ("#ffffff" if bright else MINT) if awake \
+                else ("#7fd6a4" if bright else "#2e7d4f")
+            gem.create_oval(x - r, y - r, x + r, y + r,
+                            fill=fill, outline="")
+        for sx, sy in ((28, 20), (48, 18), (44, 42), (30, 44)):
+            gem.create_oval(sx - 1, sy - 1, sx + 1, sy + 1,
+                            fill="#ffffff" if awake else "#7fd6a4",
+                            outline="")
         gem.create_polygon(facets["outline"], fill="",
                            outline=GREEN, width=2)
         dot.delete("all")
@@ -255,6 +391,8 @@ def main(argv=None):
 
     def set_awake(awake):
         motion["awake"] = bool(awake)
+        awake_text.configure(text="Awake" if awake else "Asleep",
+                             fg=GREEN if awake else MUTED)
         draw_gem()
         if motion["job"] is None and not motion["reduced"]:
             gem_tick()
@@ -314,8 +452,31 @@ def main(argv=None):
                        font=("Segoe UI", 10)).pack(anchor="w")
         return var
 
+    def hover(btn, base, hi):
+        btn.bind("<Enter>", lambda _e: btn.configure(bg=hi))
+        btn.bind("<Leave>", lambda _e: btn.configure(bg=base))
+        return btn
+
+    def card(parent, title):
+        frame = tk.Frame(parent, bg=CARD, padx=12, pady=9)
+        tk.Label(frame, text=title.upper(), bg=CARD, fg=MUTED,
+                 font=("Segoe UI", 8, "bold")).pack(anchor="w")
+        value = tk.Label(frame, text="-", bg=CARD, fg=TEXT,
+                         font=("Segoe UI", 13, "bold"), wraplength=150,
+                         justify="left")
+        value.pack(anchor="w")
+        return frame, value
+
     # ---- Setup tab ---------------------------------------------------------
     setup = pages["setup"]
+    steps_row = tk.Frame(setup, bg=BG)
+    steps_row.pack(fill="x", pady=(2, 4))
+    step_pills = []
+    for _text in ("1  Token", "2  Relay + folder", "3  Connect"):
+        pill = tk.Label(steps_row, text=_text, bg=CARD, fg=MUTED,
+                        font=("Segoe UI", 10, "bold"), padx=10, pady=6)
+        pill.pack(side="left", expand=True, fill="x", padx=(0, 6))
+        step_pills.append(pill)
     label(setup, "Wand token (from the Inspecto dashboard)", bold=True)
     token_var = entry(setup, show="*")
     show_var = check(setup, "Show token", value=False)
@@ -339,7 +500,7 @@ def main(argv=None):
     tk.Button(setup, text="Choose folder...", command=pick_dir, bg=CARD,
               fg=TEXT, relief="flat", font=("Segoe UI", 10)).pack(
                   anchor="w", pady=(6, 0))
-    label(setup, "Relay", bold=True)
+    label(setup, "Relay (your self-hosted relay URL)", bold=True)
     relay_var = entry(setup, DEFAULT_RELAY)
     autostart_var = check(setup, "Start with Windows")
     label(setup, "Command access:", color=MUTED)
@@ -349,11 +510,29 @@ def main(argv=None):
             ("lab", "Lab (docker / wsl)"),
             ("setup", "Setup (winget / choco / go - lets Wand install "
                       "its own tools)"))}
-    status = label(setup, "Not connected yet.", color=MUTED)
+    status_card = tk.Frame(setup, bg=CARD)
+    status_card.pack(fill="x", pady=(12, 0))
+    status_accent = tk.Frame(status_card, bg=MUTED, width=4)
+    status_accent.pack(side="left", fill="y")
+    status = tk.Label(status_card, text="Not connected yet.", bg=CARD,
+                      fg=MUTED, font=("Segoe UI", 10), wraplength=460,
+                      justify="left", padx=12, pady=9)
+    status.pack(side="left", fill="x", expand=True)
 
     def say(text, ok=None):
-        status.configure(text=text, fg=GREEN if ok else
-                         (RED if ok is False else MUTED))
+        color = GREEN if ok else (RED if ok is False else MUTED)
+        status.configure(text=text, fg=color)
+        status_accent.configure(bg=color)
+
+    def refresh_steps(*_args):
+        states = setup_steps(token_var.get(), relay_var.get(),
+                             work_var.get())
+        for pill, done in zip(step_pills, states):
+            pill.configure(bg="#0a2e1a" if done else CARD,
+                           fg=GREEN if done else MUTED)
+    for _var in (token_var, relay_var, work_var):
+        _var.trace_add("write", refresh_steps)
+    refresh_steps()
 
     def connect():
         token = token_var.get().strip()
@@ -427,10 +606,10 @@ def main(argv=None):
 
     buttons = tk.Frame(setup, bg=BG)
     buttons.pack(fill="x", pady=(14, 0))
-    tk.Button(buttons, text="CONNECT", command=connect, bg=GREEN,
-              fg="#06280f", relief="flat",
-              font=("Segoe UI", 12, "bold"), padx=26, pady=9).pack(
-                  side="left")
+    hover(tk.Button(buttons, text="CONNECT", command=connect, bg=GREEN,
+              fg="#06280f", activebackground="#4ade80", relief="flat",
+              font=("Segoe UI", 12, "bold"), padx=26, pady=9),
+          GREEN, "#4ade80").pack(side="left")
     for text, cmd in (("Status", check_status), ("Update", update),
                       ("Emergency stop", kill_switch)):
         tk.Button(buttons, text=text, command=cmd, bg=CARD, fg=TEXT,
@@ -441,14 +620,40 @@ def main(argv=None):
     monitor = pages["monitor"]
     mon_status = label(monitor, "Heartbeat: unknown", bold=True)
     mon_meta = label(monitor, "", color=MUTED)
+    cards_row = tk.Frame(monitor, bg=BG)
+    cards_row.pack(fill="x", pady=(8, 0))
+    mon_cards = {}
+    for _key, _title in (("heartbeat", "Heartbeat"), ("queue", "Queue"),
+                         ("tools", "Tools ready"), ("uptime", "Uptime")):
+        _frame, _value = card(cards_row, _title)
+        _frame.pack(side="left", expand=True, fill="both", padx=(0, 6))
+        mon_cards[_key] = _value
+    cards_row2 = tk.Frame(monitor, bg=BG)
+    cards_row2.pack(fill="x", pady=(6, 0))
+    for _key, _title in (("jobs", "Jobs, last hour"),
+                         ("findings", "Findings"),
+                         ("lastjob", "Last job"),
+                         ("recon", "Recon budget")):
+        _frame, _value = card(cards_row2, _title)
+        _frame.pack(side="left", expand=True, fill="both", padx=(0, 6))
+        mon_cards[_key] = _value
+    mon_cron = label(monitor, "Scheduled jobs: none configured",
+                     color=MUTED)
+    label(monitor, "Activity, last hour (green ok, red failed):",
+          color=MUTED)
+    activity = tk.Canvas(monitor, height=64, bg=CARD,
+                         highlightthickness=0)
+    activity.pack(fill="x")
     chips_box = tk.Frame(monitor, bg=BG)
     chips_box.pack(fill="x", pady=(6, 0))
     label(monitor, "Live audit log (newest last):", color=MUTED)
     log_text = tk.Text(monitor, bg=CARD, fg=TEXT, relief="flat",
-                       font=("Consolas", 9), height=14, wrap="none")
+                       font=("Consolas", 9), height=7, wrap="none")
     log_text.pack(fill="both", expand=True)
     log_text.configure(state="disabled")
-    mon_tools = label(monitor, "", color=MUTED)
+    label(monitor, "Tool status:", color=MUTED)
+    mon_tools = tk.Frame(monitor, bg=BG)
+    mon_tools.pack(fill="x")
     reduced_var = check(monitor, "Reduce motion",
                         value=motion["reduced"])
 
@@ -463,15 +668,66 @@ def main(argv=None):
               font=("Segoe UI", 10), padx=14, pady=7).pack(
                   anchor="w", pady=(8, 0))
 
+    def draw_activity(records, frame=6):
+        activity.delete("all")
+        width = max(activity.winfo_width(), 200)
+        height = 64
+        buckets = activity_buckets(records, time.time())
+        peak = max([b["ok"] + b["fail"] for b in buckets] + [1])
+        if not any(b["ok"] + b["fail"] for b in buckets):
+            activity.create_line(8, height - 10, width - 8, height - 10,
+                                 fill="#24402f")
+            activity.create_text(width // 2, height // 2,
+                                 text="No activity in the last hour yet",
+                                 fill=MUTED, font=("Segoe UI", 10))
+            return
+        grow = 1.0 if (motion["reduced"] or frame >= 6) else frame / 6.0
+        slot = (width - 16) / len(buckets)
+        for i, bucket in enumerate(buckets):
+            x0 = 8 + i * slot + 2
+            x1 = 8 + (i + 1) * slot - 2
+            ok_h = (height - 16) * bucket["ok"] / peak * grow
+            fail_h = (height - 16) * bucket["fail"] / peak * grow
+            base = height - 8
+            if ok_h:
+                activity.create_rectangle(x0, base - ok_h, x1, base,
+                                          fill=GREEN_DARK, outline="")
+            if fail_h:
+                activity.create_rectangle(
+                    x0, base - ok_h - fail_h, x1, base - ok_h,
+                    fill=RED, outline="")
+            if not (ok_h or fail_h):
+                activity.create_rectangle(x0, base - 3, x1, base,
+                                          fill="#1c2b21", outline="")
+        activity.create_text(width - 8, 8, anchor="e",
+                             text="peak %d / 5 min - now" % peak,
+                             fill=MUTED, font=("Segoe UI", 8))
+        if grow < 1.0 and motion["visible"]:
+            root.after(40, lambda: draw_activity(records, frame + 1))
+
+    probe_cache = {"at": 0.0, "tools": None}
+
     def refresh_monitor():
         def work():
-            from wand_install import (GUI_TOOLS, audit_tail, detect_tool,
-                                      format_uptime, summarize_audit)
+            from inspecto_companion import refresh_process_path
+            from wand_install import (GUI_TOOLS, audit_tail, format_uptime,
+                                      load_cron_entries, probe_tool,
+                                      summarize_audit)
+            refresh_process_path()
             config = load_saved_config() or {}
             audit_path = config.get("auditLog")
             records = audit_tail(audit_path, limit=200)
             summary = summarize_audit(records)
-            tools = [detect_tool(n) for n in GUI_TOOLS]
+            # Version-probe the tools at most once a minute: chips say
+            # "ready" only for binaries proven to run, without
+            # spawning 8 processes on every 5s refresh.
+            if probe_cache["tools"] is None \
+                    or time.time() - probe_cache["at"] > 60:
+                probe_cache["tools"] = [probe_tool(n) for n in GUI_TOOLS]
+                probe_cache["at"] = time.time()
+            tools = probe_cache["tools"]
+            cron = cron_summary(load_cron_entries(CONFIG_PATH),
+                                time.time())
             relay = config.get("relay") or relay_var.get()
             instance = config.get("instance") or instance_var.get()
             token = os.environ.get("INSPECTO_TOKEN", "") \
@@ -502,18 +758,66 @@ def main(argv=None):
                 "heartbeat": heartbeat, "awake": awake,
                 "queue": queue_depth, "uptime": uptime,
                 "records": records, "summary": summary, "tools": tools,
+                "cron": cron,
+                "state": monitor_summary(records, time.time()),
                 "auditPath": audit_path}))
         threading.Thread(target=work, daemon=True).start()
 
     def render_monitor(data):
         set_awake(data["awake"])
+        hb_text, hb_ok = heartbeat_label(data["heartbeat"])
         mon_status.configure(
-            text="Heartbeat: %s" % data["heartbeat"],
+            text="Heartbeat: %s" % hb_text,
             fg=GREEN if data["awake"] else AMBER)
         queue_txt = data["queue"] if data["queue"] is not None else "-"
         mon_meta.configure(
-            text="Monitor uptime %s - queue %s - %d audit records"
-                 % (data["uptime"], queue_txt, data["summary"]["total"]))
+            text="%d audit records - %s"
+                 % (data["summary"]["total"], data["heartbeat"]))
+        ready, total_tools = tools_ready(data["tools"])
+        mon_cards["heartbeat"].configure(
+            text=hb_text, fg=GREEN if hb_ok else AMBER)
+        mon_cards["queue"].configure(text=str(queue_txt))
+        mon_cards["tools"].configure(
+            text="%d of %d" % (ready, total_tools),
+            fg=GREEN if ready == total_tools and total_tools else TEXT)
+        mon_cards["uptime"].configure(text=data["uptime"])
+        state = data["state"]
+        mon_cards["jobs"].configure(
+            text="%d (%d ok)" % (state["jobsHour"], state["okHour"])
+            if state["jobsHour"] else "0",
+            fg=RED if state["failHour"] else TEXT)
+        mon_cards["findings"].configure(text=str(state["findings"]))
+        if state["lastLabel"]:
+            mon_cards["lastjob"].configure(
+                text="%s - %s ago" % (state["lastLabel"],
+                                      format_age(state["lastAgeSec"])),
+                fg=GREEN if state["lastOk"] else RED)
+        else:
+            mon_cards["lastjob"].configure(text="none yet", fg=MUTED)
+        recon = state["lastRecon"]
+        if recon:
+            mon_cards["recon"].configure(
+                text="%s %s/%s" % (recon["preset"] or "recon",
+                                   recon["spent"], recon["eventBudget"]))
+        else:
+            mon_cards["recon"].configure(text="no recon yet", fg=MUTED)
+        cron = data["cron"]
+        if cron["total"]:
+            due = cron["nextDueInSec"]
+            due_txt = ("due now" if due is not None and due <= 0
+                       else "next in %s" % format_age(due)
+                       if due is not None else "none enabled")
+            last_txt = (" - last %s %s" % (cron["lastName"],
+                                           "ok" if cron["lastOk"]
+                                           else "failed")
+                        if cron["lastName"] else "")
+            mon_cron.configure(
+                text="Scheduled jobs: %d of %d enabled - %s%s"
+                     % (cron["enabled"], cron["total"], due_txt, last_txt))
+        else:
+            mon_cron.configure(
+                text="Scheduled jobs: none configured")
+        draw_activity(data["records"])
         for widget in chips_box.winfo_children():
             widget.destroy()
         for chip in data["summary"]["chips"]:
@@ -538,40 +842,74 @@ def main(argv=None):
                 % (stamp, str(label_txt)[:14], rec.get("exitCode")))
         log_text.see("end")
         log_text.configure(state="disabled")
-        mon_tools.configure(text="Tools: " + " - ".join(
-            "%s %s" % (t["tool"], "ok" if t["installed"] else "missing")
-            for t in data["tools"]))
+        for widget in mon_tools.winfo_children():
+            widget.destroy()
+        for idx, tool in enumerate(data["tools"]):
+            ready = tool.get("verified", tool["installed"])
+            tk.Label(mon_tools,
+                     text="%s %s" % (tool["tool"],
+                                     "ready" if ready
+                                     else "broken" if tool.get("found")
+                                     else "missing"),
+                     bg="#0a2e1a" if ready else "#2a1d10",
+                     fg=GREEN if ready else AMBER,
+                     font=("Segoe UI", 9, "bold"), padx=6, pady=3).grid(
+                         row=idx // 4, column=idx % 4, sticky="ew",
+                         padx=(0, 6), pady=2)
+        for col in range(4):
+            mon_tools.columnconfigure(col, weight=1)
 
     # ---- Tools tab ---------------------------------------------------------
     tools_page = pages["tools"]
     label(tools_page, "Wand installs its own red-team tools. Tick what "
           "you want, press Install - already-installed tools are "
           "skipped, failures are reported per tool.", color=MUTED)
+    tools_summary = tk.Frame(tools_page, bg=CARD, padx=12, pady=10)
+    tools_summary.pack(fill="x", pady=(10, 8))
+    tools_summary_text = tk.Label(
+        tools_summary, text="Checking tools...", bg=CARD, fg=TEXT,
+        font=("Segoe UI", 12, "bold"))
+    tools_summary_text.pack(anchor="w")
+    tools_progress = tk.Canvas(tools_summary, height=10, bg="#12241a",
+                               highlightthickness=0)
+    tools_progress.pack(fill="x", pady=(7, 0))
     tool_vars = {}
     tool_rows = {}
 
     def refresh_tools():
         def work():
-            from wand_install import GUI_TOOLS, detect_tool
-            events.put(("tools",
-                        [detect_tool(n) for n in GUI_TOOLS]))
+            from inspecto_companion import refresh_process_path
+            from wand_install import GUI_TOOLS, probe_tool
+            refresh_process_path()
+            tools = [probe_tool(n) for n in GUI_TOOLS]
+            probe_cache["tools"] = tools
+            probe_cache["at"] = time.time()
+            events.put(("tools", tools))
         threading.Thread(target=work, daemon=True).start()
 
+    from inspecto_companion import TOOL_PROFILES
     from wand_install import GUI_TOOLS
     for name in GUI_TOOLS:
-        row = tk.Frame(tools_page, bg=BG)
-        row.pack(fill="x", pady=2)
+        row = tk.Frame(tools_page, bg=CARD, padx=10, pady=3)
+        row.pack(fill="x", pady=3)
         var = tk.BooleanVar(value=name in ("nuclei", "httpx", "subfinder",
                                            "katana", "ffuf", "dalfox"))
         tool_vars[name] = var
-        tk.Checkbutton(row, text=name, variable=var, bg=BG, fg=TEXT,
-                       selectcolor=CARD, activebackground=BG,
+        tk.Checkbutton(row, text=name, variable=var, bg=CARD, fg=TEXT,
+                       selectcolor=CARD_HI, activebackground=CARD,
                        activeforeground=TEXT,
-                       font=("Segoe UI", 11, "bold"), width=20,
+                       font=("Segoe UI", 11, "bold"), width=18,
                        anchor="w").pack(side="left")
-        state = tk.Label(row, text="checking...", bg=BG, fg=MUTED,
-                         font=("Segoe UI", 10))
-        state.pack(side="left")
+        profile = TOOL_PROFILES[name]
+        cap = ("cap %s/s" % profile["rateMax"]
+               if profile.get("rateMax") else "callback listener")
+        tk.Label(row, text="via %s - %s"
+                 % ("/".join(sorted(profile["install"])), cap),
+                 bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(
+                     side="left", padx=(4, 0))
+        state = tk.Label(row, text="checking...", bg=CARD_HI, fg=MUTED,
+                         font=("Segoe UI", 10, "bold"), padx=10, pady=3)
+        state.pack(side="right")
         tool_rows[name] = state
 
     consent_var = check(
@@ -579,7 +917,7 @@ def main(argv=None):
         "I allow Wand to install these tools (setup profile consent)",
         value=False)
     tools_log = tk.Text(tools_page, bg=CARD, fg=TEXT, relief="flat",
-                        font=("Consolas", 9), height=9, wrap="word")
+                        font=("Consolas", 9), height=5, wrap="word")
     tools_log.pack(fill="both", expand=True, pady=(10, 0))
     tools_log.configure(state="disabled")
 
@@ -589,7 +927,12 @@ def main(argv=None):
         tools_log.see("end")
         tools_log.configure(state="disabled")
 
+    install_state = {"running": False}
+
     def install_tools():
+        if install_state["running"]:
+            tools_say("An install is already running - watch the log.")
+            return
         names = [n for n, v in tool_vars.items() if v.get()]
         if not names:
             tools_say("Tick at least one tool first.")
@@ -598,27 +941,44 @@ def main(argv=None):
             tools_say("Tick the consent box first - Wand never installs "
                       "heavy tools silently.")
             return
+        install_state["running"] = True
+        install_button.configure(state="disabled", bg=CARD_HI, fg=MUTED,
+                                 text="INSTALLING - LIVE LOG ABOVE")
         tools_say("Installing: %s" % ", ".join(names))
 
         def work():
-            from wand_install import ensure_tools
-            results = ensure_tools(
-                names, consent=True,
-                progress=lambda tool, msg: events.put(
-                    ("tools-log", "%s: %s" % (tool, msg))))
-            for res in results:
-                line = "%s -> %s" % (res["tool"], res["status"])
-                if res.get("detail"):
-                    line += " (%s)" % res["detail"]
-                events.put(("tools-log", line))
-            events.put(("tools-log", "Done."))
-            refresh_tools()
+            from wand_install import ensure_tools, install_summary
+            try:
+                results = ensure_tools(
+                    names, consent=True,
+                    progress=lambda tool, msg: events.put(
+                        ("tools-log", "%s: %s" % (tool, msg))))
+                for res in results:
+                    line = "%s -> %s" % (res["tool"], res["status"])
+                    if res.get("version"):
+                        line += " (%s)" % res["version"]
+                    elif res.get("detail"):
+                        line += " (%s)" % res["detail"]
+                    events.put(("tools-log", line))
+                events.put(("tools-log",
+                            "Done: " + install_summary(results) + "."))
+            except Exception as exc:
+                events.put(("tools-log", "Install crashed: %s" % exc))
+            finally:
+                events.put(("tools-done", None))
+                refresh_tools()
         threading.Thread(target=work, daemon=True).start()
 
-    tk.Button(tools_page, text="INSTALL SELECTED TOOLS",
-              command=install_tools, bg=GREEN, fg="#06280f",
-              relief="flat", font=("Segoe UI", 11, "bold"),
-              padx=20, pady=9).pack(anchor="w", pady=(10, 0))
+    install_button = hover(
+        tk.Button(tools_page, text="INSTALL SELECTED TOOLS",
+                  command=install_tools, bg=GREEN, fg="#06280f",
+                  activebackground="#4ade80", relief="flat",
+                  font=("Segoe UI", 11, "bold"), padx=20, pady=10),
+        GREEN, "#4ade80")
+    install_button.pack(fill="x", pady=(10, 0))
+    tk.Button(tools_page, text="Re-check tools", command=refresh_tools,
+              bg=CARD, fg=TEXT, relief="flat", font=("Segoe UI", 10),
+              padx=14, pady=7).pack(anchor="w", pady=(8, 0))
 
     # ---- event pump + periodic monitor refresh -----------------------------
     def pump():
@@ -632,13 +992,28 @@ def main(argv=None):
                     set_awake(event[1])
                 elif kind == "monitor":
                     render_monitor(event[1])
+                elif kind == "tools-done":
+                    install_state["running"] = False
+                    install_button.configure(
+                        state="normal", bg=GREEN, fg="#06280f",
+                        text="INSTALL SELECTED TOOLS")
                 elif kind == "tools":
                     for tool in event[1]:
                         tool_rows[tool["tool"]].configure(
-                            text="installed" if tool["installed"]
-                            else "missing (via %s)"
-                                 % "/".join(tool["installers"]),
+                            text=tool_state_label(tool),
+                            bg="#0a2e1a" if tool["installed"] else "#2a1d10",
                             fg=GREEN if tool["installed"] else AMBER)
+                    ready, total_tools = tools_ready(event[1])
+                    tools_summary_text.configure(
+                        text="%d of %d tools installed"
+                             % (ready, total_tools),
+                        fg=GREEN if ready == total_tools else TEXT)
+                    tools_progress.delete("all")
+                    width = max(tools_progress.winfo_width(), 200)
+                    frac = ready / total_tools if total_tools else 0
+                    if frac:
+                        tools_progress.create_rectangle(
+                            0, 0, width * frac, 10, fill=GREEN, outline="")
                 elif kind == "tools-log":
                     tools_say(event[1])
         except queue.Empty:
