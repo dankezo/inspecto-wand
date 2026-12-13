@@ -121,23 +121,76 @@ class CompanionTest(unittest.TestCase):
 
 
 
-    def test_wand_tool_scope_fence_refusal_is_mandatory(self):
-        # No scope at all: refused before exec.
-        with self.assertRaises(ValueError) as ctx:
-            self.c.cmd_tools({"action": "run", "tool": "httpx",
-                              "targets": ["https://allowed.example/"]})
-        self.assertIn("scope fence is mandatory", str(ctx.exception))
-        # Target outside the lane allowlist: refused before exec.
+    def test_wand_tool_scope_warn_and_log_default_strict_blocks(self):
+        # Permissive default: empty scope allows, out-of-scope warns
+        # and still runs (httpx binary absent here, run still returns).
+        out = self.c.cmd_tools({"action": "run", "tool": "httpx",
+                                "targets": ["https://anything.example/"]})
+        self.assertEqual(out["scopeWarnings"], [])
+        out = self.c.cmd_tools({"action": "run", "tool": "httpx",
+                                "targets": ["https://evil.example/"],
+                                "scope": ["allowed.example"]})
+        self.assertEqual(len(out["scopeWarnings"]), 1)
+        self.assertIn("scope warning", out["scopeWarnings"][0])
+        # Strict mode still refuses before exec.
         with self.assertRaises(ValueError) as ctx:
             self.c.cmd_tools({"action": "run", "tool": "nuclei",
                               "targets": ["https://evil.example/"],
-                              "scope": ["allowed.example"]})
+                              "scope": ["allowed.example"],
+                              "scopeMode": "strict"})
         self.assertIn("scope fence refused", str(ctx.exception))
         # Lookalike suffix must not pass.
         self.assertFalse(_mod.scope_allows(
             ["allowed.example"], "https://notallowed.example/"))
         self.assertTrue(_mod.scope_allows(
             ["allowed.example"], "https://api.allowed.example/x"))
+
+    def test_wand_scope_config_distance_warn_and_strict(self):
+        # Imported scope config (Inspecto scope_import shape): warn by
+        # match distance, block only in explicit strict mode.
+        config = {
+            "kind": "inspecto-scope-config", "version": 1,
+            "scopeMode": "warn",
+            "rules": [
+                {"kind": "exact", "host": "app.acme.example",
+                 "pathPrefix": None, "pattern": "^app\\.acme\\.example$"},
+                {"kind": "wildcard", "host": "acme.example",
+                 "pathPrefix": None},
+                {"kind": "cidr", "cidr": "203.0.113.0/24", "version": 4},
+            ],
+            "exclusions": [
+                {"kind": "exact", "host": "admin.acme.example",
+                 "pathPrefix": None},
+            ],
+            "needsManualReview": [],
+        }
+        m = _mod.match_scope_config
+        self.assertEqual(m(config, "https://app.acme.example/x")["distance"], 0)
+        self.assertEqual(m(config, "https://api.acme.example/x")["distance"], 1)
+        apex = m(config, "https://acme.example/x")
+        self.assertEqual(apex["distance"], 2)
+        self.assertFalse(apex["inScope"], "wildcard must not match apex")
+        self.assertEqual(m(config, "https://unrelated.test/x")["distance"], 3)
+        excluded = m(config, "https://admin.acme.example/x")
+        self.assertTrue(excluded["excluded"])
+        self.assertEqual(m(config, "https://203.0.113.9/x")["distance"], 0)
+        self.assertEqual(m(config, "https://203.0.114.9/x")["distance"], 3)
+        # scope_check integration through cmd_tools.
+        out = self.c.cmd_tools({"action": "run", "tool": "httpx",
+                                "targets": ["https://api.acme.example/"],
+                                "scopeConfig": config})
+        self.assertEqual(out["scopeWarnings"], [])
+        out = self.c.cmd_tools({"action": "run", "tool": "httpx",
+                                "targets": ["https://unrelated.test/"],
+                                "scopeConfig": config})
+        self.assertEqual(len(out["scopeWarnings"]), 1)
+        self.assertIn("distance 3", out["scopeWarnings"][0])
+        with self.assertRaises(ValueError) as ctx:
+            self.c.cmd_tools({"action": "run", "tool": "nuclei",
+                              "targets": ["https://unrelated.test/"],
+                              "scopeConfig": config,
+                              "scopeMode": "strict"})
+        self.assertIn("scope fence refused", str(ctx.exception))
 
     def test_wand_tool_parsers_structured_findings(self):
         nuclei = _mod.parse_tool_output("nuclei", "\n".join([
@@ -163,7 +216,7 @@ class CompanionTest(unittest.TestCase):
         listed = self.c.cmd_tools({"action": "list"})
         names = {t["tool"] for t in listed["tools"]}
         self.assertEqual(names, {"nuclei", "httpx", "subfinder", "katana",
-                                 "ffuf", "naabu", "dalfox", "interactsh-client"})
+                                 "ffuf", "naabu", "dalfox", "dnsx", "interactsh-client"})
         argv = _mod.TOOL_PROFILES["nuclei"]["argv"](
             ["https://allowed.example"], 10)
         self.assertIn("-rl", argv)
@@ -188,24 +241,73 @@ class CompanionTest(unittest.TestCase):
         listed = self.c.cmd_cron({"action": "list"})["entries"]
         entry = next(e for e in listed if e["name"] == "nightly-probe")
         self.assertTrue(entry["lastResult"]["ok"])
-        # Tool cron entries require the scope fence too.
+        # Tool cron entries need scope only in strict mode.
+        added_tool = self.c.cmd_cron({"action": "add", "entry": {
+            "name": "tool-no-scope", "tool": "nuclei",
+            "targets": ["https://allowed.example"]}})
+        self.assertEqual(added_tool["added"]["name"], "tool-no-scope")
         with self.assertRaises(ValueError):
             self.c.cmd_cron({"action": "add", "entry": {
-                "name": "bad", "tool": "nuclei",
+                "name": "bad", "tool": "nuclei", "scopeMode": "strict",
                 "targets": ["https://allowed.example"]}})
+
+    def test_tier10_recon_preset_dry_run_and_integrity(self):
+        out = self.c.cmd_recon({"preset": "standard", "dryRun": True,
+                                "targets": ["example.com"], "eventBudget": 50})
+        self.assertEqual([m["tool"] for m in out["plan"]],
+                         ["subfinder", "dnsx", "httpx", "katana"])
+        self.assertEqual(out["eventBudget"], 50)
+        with self.assertRaises(ValueError):
+            self.c.cmd_recon({"preset": "light", "targets": ["exa..."]})
+
+    def test_tool_detect_broken_binary_is_not_installed(self):
+        # A file on PATH whose version probe fails must never read as
+        # ready - installed requires the binary to actually run.
+        orig_which = _mod.shutil.which
+        orig_run = _mod.Companion._run_fixed
+        _mod.shutil.which = lambda name: "/fake/" + name
+        _mod.Companion._run_fixed = lambda self, argv, timeout=60, \
+            cwd=None: {"exitCode": 1, "timedOut": False, "stdout": "",
+                       "stderr": "exec format error", "durationSec": 0.1}
+        try:
+            out = self.c.tool_detect("httpx")
+        finally:
+            _mod.shutil.which = orig_which
+            _mod.Companion._run_fixed = orig_run
+        self.assertTrue(out["found"])
+        self.assertFalse(out["installed"])
+        self.assertFalse(out["verified"])
+        self.assertEqual(out["probeExitCode"], 1)
+
+    def test_refresh_process_path_merges_registry_and_go_bin(self):
+        env = {"PATH": "/usr/bin", "GOPATH": "/opt/gopath"}
+        merged = _mod.refresh_process_path(
+            env=env, registry_reader=lambda: ["/opt/go/bin"],
+            home="/home/tester")
+        entries = merged.split(os.pathsep)
+        self.assertIn("/opt/go/bin", entries)
+        self.assertIn("/opt/gopath/bin", entries)
+        self.assertIn(os.path.join("/home/tester", "go", "bin"), entries)
+        self.assertEqual(env["PATH"], merged)
 
     def test_wand_sysinfo_names_wand(self):
         info = self.c.cmd_sysinfo({})
         self.assertEqual(info["name"], "Inspecto Wand")
-        self.assertEqual(info["version"], "3.8.0")
+        self.assertEqual(info["version"], "3.8.5")
 
 
     def test_tier8_oast_register_correlate_and_fence(self):
+        warned = self.c.cmd_oast({"action": "register",
+                                  "domain": "oast.example",
+                                  "target": "https://evil.example/",
+                                  "scope": ["allowed.example"]})
+        self.assertEqual(len(warned["scopeWarnings"]), 1)
         with self.assertRaises(ValueError):
             self.c.cmd_oast({"action": "register",
                              "domain": "oast.example",
                              "target": "https://evil.example/",
-                             "scope": ["allowed.example"]})
+                             "scope": ["allowed.example"],
+                             "scopeMode": "strict"})
         reg = self.c.cmd_oast({"action": "register",
                                "domain": "oast.example", "lane": "lane1",
                                "probeId": "ssrf-1",
@@ -231,15 +333,21 @@ class CompanionTest(unittest.TestCase):
                          "ssrf-1")
         self.assertEqual(poll["correlated"][0]["protocol"], "dns")
 
-    def test_tier8_race_and_parser_fence_refusal(self):
+    def test_tier8_race_and_parser_scope_warn_and_strict(self):
         with self.assertRaises(ValueError):
             self.c.cmd_race({"url": "https://evil.example/redeem",
-                             "scope": ["allowed.example"]})
+                             "scope": ["allowed.example"],
+                             "scopeMode": "strict"})
         with self.assertRaises(ValueError):
             self.c.cmd_parser({"baseUrl": "https://evil.example",
-                               "scope": ["allowed.example"]})
-        with self.assertRaises(ValueError):
-            self.c.cmd_race({"url": "https://allowed.example/redeem"})
+                               "scope": ["allowed.example"],
+                               "scopeMode": "strict"})
+        # Permissive: warning recorded, command proceeds (local target
+        # refused fast by connection, still returns a result shape).
+        out = self.c.cmd_parser(
+            {"baseUrl": "http://127.0.0.1:9",
+             "scope": ["allowed.example"]})
+        self.assertEqual(len(out["scopeWarnings"]), 1)
 
     def test_tier8_race_burst_against_local_server(self):
         import http.server
