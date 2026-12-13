@@ -1,7 +1,26 @@
 Inspecto Wand - setup (Windows)
 
-Easiest: double-click Cai-Dat-Inspecto.bat, paste your Wand token,
-hit CONNECT. The green galaxy iris means Wand is awake.
+First time: double-click Setup-Inspecto-Wand.bat.
+It finds Python, installs the one optional dependency (certifi),
+and opens the setup window. Paste your Wand token, pick a work
+folder and command profiles, hit CONNECT. The animated galaxy gem
+means Wand is awake. Then open the Tools tab and press
+INSTALL SELECTED TOOLS - Wand installs its own red-team tools
+(nuclei, httpx, subfinder, katana, ffuf, dalfox) via winget/choco/go,
+skipping tools that are already installed. Nothing installs without
+your consent tick + click.
+
+Every day after that: double-click Run-Inspecto-Wand.bat.
+It starts the companion and opens the Monitor window (live audit
+log, heartbeat status, recent commands, tool status). If setup was
+never done, it tells you to run the setup bat first.
+
+Cai-Dat-Inspecto.bat is kept as an alias of the setup launcher.
+
+No Python on the machine? The setup bat says so and opens
+https://www.python.org/downloads/ - install Python 3.10+, tick
+"Add python.exe to PATH", then run the setup bat again. Or use
+InspectoWand.exe from the GitHub release (no Python needed).
 
 Command line alternative, from this folder in PowerShell:
 
