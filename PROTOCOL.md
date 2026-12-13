@@ -77,7 +77,30 @@ and honest partial failure naming the exact failing step.
 under the owner's `oastDomain`, bound to a correlation id), `list`,
 `poll` (parse interaction lines, correlate hits back to the probe that
 planted the payload). Callback infrastructure belongs to the owner;
-probe targets stay inside the lane scope fence.
+probe targets follow the scope mode below.
+
+## Scope config (Tier 9)
+
+- `scope_import` (extension command, pure computation) turns a
+  caller-supplied program dump (bounty-targets-data shape, HackerOne
+  structured_scopes, Intigriti domains, plain lists or text) into a
+  scope config: `{kind: "inspecto-scope-config", version: 1,
+  scopeMode: "warn", rules, exclusions, needsManualReview, counts}`.
+  Import is fail-closed: only exact hosts, *.wildcards (subdomains
+  only, never the apex), URLs with optional path prefix, IPs and
+  CIDRs become anchored rules; anything ambiguous is listed under
+  needsManualReview and never becomes a rule. Manual rules
+  (`origin: "manual"`) survive re-import.
+- Both sides accept `params.scopeConfig` wherever they accept
+  `params.scope`: Inspecto probes and Wand tool/race/parser checks
+  warn by match distance (0 exact/url/ip/cidr, 1 wildcard, 2 near,
+  3 unrelated; exclusions always warn) and block only under explicit
+  `scopeMode: "strict"`. Warn-and-log remains the default.
+- `excavate` (passive netlog event extraction) and `triage`
+  (7-question gate, FP traps, coverage ledger) are extension-side
+  commands; packs carry excavate/triage/coverage sections inside the
+  signature chain, and a triage/coverage FAIL strips the proven
+  label.
 
 ## Identity rule
 
@@ -95,14 +118,14 @@ remembered, and the row disappears the moment Wand connects.
 
 - Default deny: Wand exec only via named allowlist profiles, files and
   cwd only inside configured fence directories, red-team tool runs only
-  against an explicit per-lane scope allowlist, refused before exec.
+  with scope warn-and-log by default; refused before exec only in strict scopeMode.
 - Kill switch file next to the Wand config stops all exec.
 - Secrets never appear in results, logs, audit entries, or this repo.
   Audit lines carry argv hashes, exit codes, durations.
 
 ## Version pairing
 
-- Inspecto and Wand share one version line (currently 3.8.0). A
+- Inspecto and Wand share one version line (Inspecto 3.8.6, Wand 3.8.5). A
   protocol change bumps both, updates both PROTOCOL.md twins, and the
   relay rejects unknown command types rather than guessing.
 - Wire compatibility anchors that must not change silently: instance
