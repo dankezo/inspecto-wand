@@ -31,5 +31,24 @@ registers start-with-Windows, and runs Wand immediately. It appears
 on the Inspecto dashboard as companion-main (wire name unchanged).
 
 Edit later if needed: %USERPROFILE%\.inspecto-companion.json
-(work folders and command profiles). Emergency stop: create the file
-INSPECTO-KILL next to that config.
+(work folders and command profiles). Emergency stop button stops
+current jobs once and leaves no lock. There is no lock toggle: a
+legacy INSPECTO-KILL file is ignored and deleted on CONNECT.
+Setup first removes old Wand scheduled tasks, GUI and companion
+processes and verifies none survive before opening this build.
+CONNECT re-registers start-with-Windows for this build and only
+says Connected when the companion version matches.
+
+
+## asnmap PDCP key
+
+`asnmap` needs a free ProjectDiscovery Cloud Platform (PDCP) API key.
+In Wand, open **Tools**: the asnmap PDCP card shows whether a key is
+configured. Press **Get free key**, sign in or sign up at
+https://cloud.projectdiscovery.io/settings/api-key, copy the key,
+paste it into the masked field, then press **Save & verify**. Wand
+stores it in the user `PDCP_API_KEY` environment on Windows (or
+`~/.config/projectdiscovery/pdcp.yaml` elsewhere), verifies it with a
+real asnmap lookup, clears the field, and never logs or displays the
+key. A running companion picks up a newly saved key on the next
+asnmap run, no restart needed.

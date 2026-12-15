@@ -13,7 +13,19 @@ import unittest
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 
+# Isolate HOME: resolution searches ~/go/bin etc., so a real
+# nuclei/httpx there would read as already-installed past the
+# fake `which` simulations below.
+_TEST_HOME = tempfile.mkdtemp(prefix="wand-packaging-home-")
+os.environ["HOME"] = _TEST_HOME
+os.environ["USERPROFILE"] = _TEST_HOME
+os.environ.pop("GOPATH", None)
+os.environ.pop("GOBIN", None)
+os.environ.pop("LOCALAPPDATA", None)
+os.environ.pop("APPDATA", None)
+
 import wand_install as wi  # noqa: E402
+wi.install_prebuilt = lambda name, log=lambda m: None, home=None: (False, 'stubbed in tests')
 
 
 def fake_which(present):
@@ -62,7 +74,7 @@ class EnsureTools(unittest.TestCase):
         self.assertIn("boom", results[0]["detail"])
 
     def test_no_package_manager_is_failed_with_reason(self):
-        # 3.8.5: no winget/choco/go at all is an honest failure that
+        # 3.8.7: no winget/choco/go at all is an honest failure that
         # tells the owner to install Go, not a bare "no-installer".
         results = wi.ensure_tools(
             ["subfinder"], consent=True,
@@ -74,7 +86,7 @@ class EnsureTools(unittest.TestCase):
 
     def test_go_bootstrap_then_installs_same_session(self):
         # httpx only has a go recipe; Go missing, winget present.
-        # 3.8.5: bootstrap + registry PATH refresh means httpx installs
+        # 3.8.7: bootstrap + registry PATH refresh means httpx installs
         # in the SAME session - no "needs-restart" anymore.
         present = {"winget"}
         calls = []
@@ -165,6 +177,11 @@ class PackagingShape(unittest.TestCase):
         self.assertIn("python.org/downloads", setup)
         self.assertIn("certifi", setup)
         self.assertIn("inspecto_setup.pyw", setup)
+        # Preflight cleanup runs (and must verify) before launch.
+        self.assertIn("--cleanup-old", setup)
+        self.assertLess(setup.index("--cleanup-old"),
+                        setup.index('start "" %PYW%'))
+        self.assertIn("NOT verified", setup)
         run = self.read("Run-Inspecto-Wand.bat")
         self.assertIn("--monitor", run)
         self.assertIn("Setup-Inspecto-Wand.bat", run)
@@ -173,10 +190,40 @@ class PackagingShape(unittest.TestCase):
 
     def test_gui_has_monitor_tools_motion(self):
         gui = self.read("inspecto_setup.pyw")
+        # Emergency stop integrated in the balanced action row,
+        # never an orphan safety row (Danny screenshot 2026-12-15).
+        self.assertIn("(18, 12, 9, 9, 14)", gui)
+        self.assertNotIn("safety_row", gui)
         for needle in ("Monitor", "Tools", "ensure_tools", "audit_tail",
                        "gem_spiral_points", "INSPECTO_REDUCED_MOTION",
                        "--monitor"):
             self.assertIn(needle, gui)
+
+    def test_no_console_windows_or_duplicates(self):
+        # Danny 2026-12-15: many windows, looks hacked; GUI claimed
+        # connected while relay saw a 17h-stale companion.
+        run = self.read("Run-Inspecto-Wand.bat")
+        self.assertNotIn("/min", run)
+        ps1 = self.read("install-windows.ps1")
+        self.assertIn("pythonw", ps1)
+        self.assertIn("Stop-ScheduledTask", ps1)
+        self.assertIn("MultipleInstances IgnoreNew", ps1)
+        # CONNECT starts directly with the fresh env; the task is
+        # AtLogOn only (stale task env killed the companion silently)
+        self.assertNotRegex(ps1, r"(?m)^Start-ScheduledTask")
+        self.assertIn("-PassThru", ps1)
+        self.assertIn("exited at startup", ps1)
+        gui = self.read("inspecto_setup.pyw")
+        self.assertIn("connection_state", gui)
+        self.assertIn("WM_DELETE_WINDOW", gui)  # close = hide
+        self.assertNotIn('events.put(("awake", True))', gui)
+        companion = self.read("inspecto_companion.py")
+        self.assertIn("CREATE_NO_WINDOW", companion)
+        self.assertIn("acquire_single_instance", companion)
+        self.assertIn("resolve_token", companion)
+        self.assertIn("startup receipt", companion.lower())
+        installer = self.read("wand_install.py")
+        self.assertIn("hidden_process_kwargs", installer)
 
     def test_entry_modes(self):
         entry = self.read("inspecto_wand.py")

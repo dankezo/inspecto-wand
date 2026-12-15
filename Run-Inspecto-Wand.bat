@@ -38,17 +38,17 @@ if not defined PYW (
   exit /b 1
 )
 
-rem Start the companion hidden if the scheduled task is not running it.
-rem A second copy is harmless: the relay keeps the freshest heartbeat,
-rem and the kill switch file stops all copies.
-schtasks /query /tn "AgentInspectoCompanion" >nul 2>nul
-if errorlevel 1 (
-  echo Starting the Wand companion...
-  start "" /min %PYW% inspecto_companion.py "%USERPROFILE%\.inspecto-companion.json"
-) else (
-  schtasks /run /tn "AgentInspectoCompanion" >nul 2>nul
-)
+rem Start THIS folder's companion in the background. Never run the
+rem scheduled task from here: an old task registration can point at
+rem an old copy and resurrect it (live 2026-12-15: 3.8.5 kept
+rem winning). The task is only for AtLogOn autostart and CONNECT
+rem re-registers it at this build. pythonw + the companion
+rem single-instance lock mean: no console window, never a second
+rem copy. If the Monitor says version mismatch, press CONNECT -
+rem it terminates old companions and replaces the task.
+start "" %PYW% inspecto_companion.py "%USERPROFILE%\.inspecto-companion.json"
 
-echo Opening the Wand monitor...
+rem One window only: if Wand is already open (or hidden in the
+rem background), this brings that same window forward.
 start "" %PYW% inspecto_setup.pyw --monitor
 exit /b 0

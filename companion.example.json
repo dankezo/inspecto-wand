@@ -55,5 +55,24 @@
   },
   "relay": "https://your-relay.example.com/bridge",
   "cron": [],
-  "scopeMode": "permissive"
+  "scopeMode": "permissive",
+  "toolUpdateCheck": true,
+  "toolAutoUpdate": true,
+  "toolUpdateIntervalSec": 86400,
+  "browserProfiles": {
+    "browserPath": "",
+    "extensionPath": "",
+    "root": ""
+  },
+  "smsOtp": {
+    "url": ""
+  },
+  "gatewayDir": "",
+  "gateway": {
+    "dir": "",
+    "sshHost": "",
+    "sshUser": "",
+    "sshKey": "",
+    "sshPort": 22
+  }
 }

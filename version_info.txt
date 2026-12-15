@@ -17,12 +17,12 @@ VSVersionInfo(
           [StringStruct('CompanyName', 'dankezo'),
            StringStruct('FileDescription',
                         'Inspecto Wand - Agent Inspecto companion'),
-           StringStruct('FileVersion', '3.8.5'),
+           StringStruct('FileVersion', '3.10.0'),
            StringStruct('InternalName', 'InspectoWand'),
            StringStruct('LegalCopyright', 'MIT License'),
            StringStruct('OriginalFilename', 'InspectoWand.exe'),
            StringStruct('ProductName', 'Inspecto Wand'),
-           StringStruct('ProductVersion', '3.8.5')])
+           StringStruct('ProductVersion', '3.10.0')])
       ]),
     VarFileInfo([VarStruct('Translation', [1033, 1200])])
   ]

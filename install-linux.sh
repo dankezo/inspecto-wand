@@ -27,6 +27,14 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 EOF
+# Replace any old companion (any path) - it must not keep winning
+# the single-instance lock/heartbeat after this install. Legacy
+# INSPECTO-KILL is ignored and deleted; there is no lock latch.
+rm -f "$(dirname "$CONFIG")/INSPECTO-KILL"
+systemctl --user stop inspecto-companion.service 2>/dev/null || true
+pkill -f '[i]nspecto_companion.py' 2>/dev/null || true
+sleep 1
 systemctl --user daemon-reload
-systemctl --user enable --now inspecto-companion.service
-echo "inspecto-companion service enabled. Kill switch: touch $(dirname "$CONFIG")/INSPECTO-KILL"
+systemctl --user enable inspecto-companion.service
+systemctl --user restart inspecto-companion.service
+echo "inspecto-companion service enabled (new build; old companions terminated). No lock latch."

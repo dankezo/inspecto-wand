@@ -1,17 +1,22 @@
 @echo off
-rem Inspecto Wand - first-time setup.
-rem Finds Python, installs the one optional dependency (certifi, for
-rem reliable TLS on Windows), then opens the setup window: paste token,
-rem pick profiles, CONNECT. Tools self-install from the Tools tab.
+rem Inspecto Wand - setup / replace with this build.
+rem 1. Finds Python. 2. Removes every old Wand scheduled task, GUI
+rem and companion process (any folder/version) and verifies none
+rem survive. 3. Only then opens THIS build's setup window: paste
+rem token, pick profiles, CONNECT. CONNECT re-registers the
+rem start-with-Windows task for this build when ticked.
 setlocal
 cd /d %~dp0
 title Inspecto Wand Setup
 
+set "PYW="
+where pyw >nul 2>nul && set "PYW=pyw"
+if not defined PYW where pythonw >nul 2>nul && set "PYW=pythonw"
 set "PY="
-where pyw >nul 2>nul && set "PY=pyw"
-if not defined PY where pythonw >nul 2>nul && set "PY=pythonw"
-if not defined PY where py >nul 2>nul && set "PY=py"
+where py >nul 2>nul && set "PY=py"
 if not defined PY where python >nul 2>nul && set "PY=python"
+if not defined PY set "PY=%PYW%"
+if not defined PYW set "PYW=%PY%"
 
 if not defined PY (
   echo.
@@ -33,10 +38,24 @@ rem the companion falls back to the system store.
 %PY% -c "import certifi" >nul 2>nul
 if errorlevel 1 (
   echo Installing certifi ^(one-time, for reliable TLS^)...
-  %PY% -m pip install --user --quiet certifi
+  %PY% -m pip install --user --quiet --disable-pip-version-check certifi
   if errorlevel 1 echo certifi install failed - continuing without it.
 )
 
+rem Preflight cleanup with the console Python so the result is
+rem visible. Exit 2 = an old Wand copy could not be verified gone;
+rem do not launch into a mixed old/new state.
+%PY% inspecto_setup.pyw --cleanup-old
+if errorlevel 1 (
+  echo.
+  echo   Old Wand cleanup was NOT verified. Nothing was launched.
+  echo   Close any Wand window / pythonw companion in Task Manager,
+  echo   then double-click this file again.
+  echo.
+  pause
+  exit /b 2
+)
+
 echo Opening Inspecto Wand setup...
-start "" %PY% inspecto_setup.pyw
+start "" %PYW% inspecto_setup.pyw
 exit /b 0
